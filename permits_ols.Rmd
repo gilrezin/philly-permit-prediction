@@ -674,5 +674,66 @@ p <- ggplot() +
   )
 
 ggsave("outputs/permits_ols_residuals.png", p, width = 8, height = 9, dpi = 300)
-p
+
 ```
+
+# Predictions
+
+"What if" scenarios for one block group: the one around the Snyder subway
+station (Broad Street Line, Broad St & Snyder Ave). Each scenario changes a
+single predictor and keeps every other predictor as observed, so the rows are
+not cumulative. Predictions are made on the `log(1 + permits)` scale and
+back-transformed, so each change is a percentage of the baseline prediction,
+not a fixed number of permits.
+
+```{r predictions}
+# Block group containing the Snyder station
+station <- st_sfc(st_point(c(-75.1694, 39.9236)), crs = 4326) |> st_transform(crs_m)
+example <- model_data[lengths(st_intersects(model_data, station)) > 0, ] |>
+  st_drop_geometry() |>
+  slice(1)
+
+# Densest residential district the model distinguishes. The high-density
+# districts (RM-3, RM-4) are the main zoning of too few block groups and were
+# pooled into "Other", so they cannot be predicted on their own.
+high_density_zoning <- "RM-2"
+stopifnot(high_density_zoning %in% levels(model_data$zoning))
+
+scenarios <- bind_rows(
+  list(
+    "Baseline (as observed)"             = example,
+    "Zoning: high-density residential"   = mutate(example, zoning = factor(high_density_zoning,
+                                                                           levels = levels(zoning))),
+    "TOD zone: FALSE to TRUE"            = mutate(example, tod = 1L),
+    "Opportunity Zone: FALSE to TRUE"    = mutate(example, opp_zone = 1L),
+    "Travel time to Center City: -10%"   = mutate(example, minutes = 0.9 * minutes)
+  ),
+  .id = "scenario"
+)
+
+pred <- predict(fit, newdata = scenarios, interval = "confidence", level = 0.95)
+
+predictions <- scenarios |>
+  transmute(scenario,
+            zoning,
+            tod      = tod == 1,
+            opp_zone = opp_zone == 1,
+            minutes,
+            pred_log_permits = pred[, "fit"],
+            pred_permits     = expm1(pred[, "fit"]),
+            ci_low           = expm1(pred[, "lwr"]),
+            ci_high          = expm1(pred[, "upr"]),
+            change_pct       = 100 * (pred_permits / pred_permits[1] - 1))
+
+knitr::kable(
+  predictions, digits = 1,
+  caption = paste0("Predicted new-construction permits for block group ", example$GEOID,
+                   " under each scenario (95% confidence interval on the prediction)")
+)
+```
+
+Block group `r example$GEOID` had `r example$permits` permits over the period
+and a baseline prediction of `r round(expm1(pred[1, "fit"]), 1)`. It is zoned
+`r example$zoning`, is `r if (example$tod == 1) "inside" else "outside"` a TOD
+overlay and `r if (example$opp_zone == 1) "inside" else "outside"` an
+Opportunity Zone.
