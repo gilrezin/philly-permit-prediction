@@ -10,3 +10,5 @@ This project uses a block-group-level OLS regression trained on over a decade of
 demographics, housing market conditions, and zoning drive actual development. By comparing predicted permit potential against observed construction, 
 the model pinpoints underperforming neighborhoods where fundamentals support growth—helping city officials target incentives to spur denser, more 
 equitable housing supply where it will have the greatest impact.
+
+Full report can be found at: https://gilrezin.github.io/philly-permit-prediction/final_challenge.html
