@@ -226,4 +226,3 @@ p <- ggplot() +
   )
 
 ggsave("outputs/isochrone_center_city.png", p, width = 8, height = 9, dpi = 300)
-p

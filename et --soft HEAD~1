@@ -1,0 +1,43 @@
+[33mcommit 6c7e7c8b899b0c4b56990a5081d00b0e9f363747[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mreport[m[33m)[m
+Author: Tatar Anurakwongsri <chanon.anurakwongsri@gmail.com>
+Date:   Thu Dec 10 20:01:24 2026 -0500
+
+    Added quarto doc
+
+ data/permits.geojson                               |    1 [32m+[m
+ data/permits_ols_residuals.gpkg                    |  Bin [31m0[m -> [32m643072[m bytes
+ data/zoning_base_districts.gpkg                    |  Bin [31m0[m -> [32m29028352[m bytes
+ data/zoning_overlays.gpkg                          |  Bin [31m0[m -> [32m11141120[m bytes
+ final_challenge.html                               | 3626 [32m++++++++++++++++++++[m
+ final_challenge.qmd                                | 1069 [32m++++++[m
+ final_challenge_files/figure-html/histograms-1.png |  Bin [31m0[m -> [32m47828[m bytes
+ .../figure-html/histograms-transformed-1.png       |  Bin [31m0[m -> [32m32884[m bytes
+ .../figure-html/residuals-vs-fitted-1.png          |  Bin [31m0[m -> [32m38220[m bytes
+ .../figure-html/unnamed-chunk-1-1.png              |  Bin [31m0[m -> [32m118930[m bytes
+ .../figure-html/unnamed-chunk-10-1.png             |  Bin [31m0[m -> [32m59889[m bytes
+ .../figure-html/unnamed-chunk-14-1.png             |  Bin [31m0[m -> [32m66245[m bytes
+ .../figure-html/unnamed-chunk-15-1.png             |  Bin [31m0[m -> [32m68215[m bytes
+ .../figure-html/unnamed-chunk-2-1.png              |  Bin [31m0[m -> [32m83672[m bytes
+ .../figure-html/unnamed-chunk-3-1.png              |  Bin [31m0[m -> [32m87793[m bytes
+ .../figure-html/unnamed-chunk-4-1.png              |  Bin [31m0[m -> [32m89542[m bytes
+ .../figure-html/unnamed-chunk-5-1.png              |  Bin [31m0[m -> [32m75184[m bytes
+ .../figure-html/unnamed-chunk-6-1.png              |  Bin [31m0[m -> [32m73754[m bytes
+ .../figure-html/unnamed-chunk-7-1.png              |  Bin [31m0[m -> [32m90587[m bytes
+ .../figure-html/unnamed-chunk-8-1.png              |  Bin [31m0[m -> [32m39917[m bytes
+ .../figure-html/unnamed-chunk-9-1.png              |  Bin [31m0[m -> [32m38714[m bytes
+ ...tstrap-215b371544c282197b31c8aa00ce3677.min.css |   12 [32m+[m
+ .../libs/bootstrap/bootstrap-icons.css             | 2106 [32m++++++++++++[m
+ .../libs/bootstrap/bootstrap-icons.woff            |  Bin [31m0[m -> [32m180288[m bytes
+ .../libs/bootstrap/bootstrap.min.js                |    7 [32m+[m
+ .../libs/clipboard/clipboard.min.js                |    7 [32m+[m
+ .../libs/quarto-html/anchor.min.js                 |    9 [32m+[m
+ .../libs/quarto-html/popper.min.js                 |    6 [32m+[m
+ ...ghlighting-64a204ab8560d761af7679ceaba22944.css |  236 [32m++[m
+ final_challenge_files/libs/quarto-html/quarto.js   |  845 [32m+++++[m
+ .../libs/quarto-html/tabsets/tabsets.js            |   95 [32m+[m
+ final_challenge_files/libs/quarto-html/tippy.css   |    1 [32m+[m
+ .../libs/quarto-html/tippy.umd.min.js              |    2 [32m+[m
+ isochrone_center_city.R                            |    1 [31m-[m
+ outputs/permits_ols_residuals.png                  |  Bin [31m0[m -> [32m752601[m bytes
+ permits_ols.Rmd                                    |  881 [32m+++++[m
+ 36 files changed, 8903 insertions(+), 1 deletion(-)

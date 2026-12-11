@@ -1,0 +1,1069 @@
+---
+title: "OLS model of new-construction permits by block group"
+author: "Gil Rezin, Tatar Anurakwongsri, Thomas Hagos"
+date: 2026-12-11
+format:
+  html:
+    toc: true
+    toc_float: true
+    code-fold: show
+    code-tools: true
+execute:
+  warning: false
+  message: false
+freeze: false
+---
+
+# Executive Summary
+
+Philadelphia stands at a pivotal moment in its urban development trajectory. 
+Like many legacy cities, it faces compounding pressures: a worsening national 
+housing shortage, aging infrastructure, chronically and low public transit 
+ridership. These forces do not operate independently. Low  ridership weakens the 
+financial case for transit investment, which in turnreduces the accessibility of 
+neighborhoods, which suppresses development interest, which limits housing 
+supply. Breaking this feedback loop requires  coordinated action from planners, 
+developers, and city officials.
+
+The City of Philadelphia has already signaled its intent to act, most notably 
+through its Transit-Oriented Communities (TOC) zoning overlay program, which 
+designates station-area neighborhoods for higher-density, mixed-use development. 
+However, designating an overlay is not the same as producing housing. Developers 
+respond to market signals, such as land costs, rent levels, income demographics, 
+and accessibility, that zoning alone cannot override. The question is not just 
+where can we build but where will building actually happen. A TOC designation in 
+a neighborhood with weak transit access, suppressed rents, and high vacancy 
+rates will attract far less private investment than one in a corridor where 
+those fundamentals already point toward growth.
+
+That gap is exactly what this model is designed to measure. Using a 
+block-group-level OLS regression trained on over a decade of new construction 
+permit data, the model quantifies the relationship between observed development 
+activity and the structural conditions that drive it, such as transit access, 
+socioeconomic demographics, housing market indicators, and zoning designations, 
+to identify where the city can most efficiently close the gap between potential 
+and reality. Where actual permit counts fall below what the model predicts, the 
+underlying conditions support development but something is holding it back, and 
+those are precisely the neighborhoods where targeted intervention is most likely
+to move the needle. In the end, permits are a numbers game: by giving city 
+officials the tools to direct incentives toward the right areas, the model 
+creates the conditions for competition among developers that yields denser, more 
+sustainable, and more equitable outcomes in the neighborhoods that need it most 
+and are best positioned to absorb it.
+
+
+# Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+options(java.parameters = "-Xmx4G")   # must be set before r5r loads
+options(tigris_use_cache = TRUE)
+options(timeout = 1800)
+
+library(sf)
+library(dplyr)
+library(tidyr)
+library(forcats)
+library(ggplot2)
+library(tigris)
+library(tidycensus)
+library(data.table)
+library(purrr)
+```
+
+This document builds one row per Census block group in Philadelphia and fits
+an OLS model of (logged) new-construction permit counts on:
+
+| Predictor | Type | Source |
+|---|---|---|
+| Travel time to Center City | minutes | r5r, walking + transit |
+| Poverty rate | % | ACS 5-year |
+| Median household income | $1,000s | ACS 5-year (census tract) |
+| Bachelor's degree or higher | % of adults 25+ | ACS 5-year |
+| Median gross rent | $ per month | ACS 5-year (census tract) |
+| Median home value | $1,000s | ACS 5-year (census tract) |
+| Owner-occupied homes | % of occupied units | ACS 5-year |
+| In a TOD zone | 0/1 | OpenDataPhilly zoning overlays |
+| In an Opportunity Zone | 0/1 | `data/Opportunity Zones.geojson` |
+| Current zoning | categorical | OpenDataPhilly zoning base districts |
+
+Every download is cached in `data/`, so only the first knit is slow. Delete a
+cached file to refresh it. The ACS step needs a Census API key
+(`tidycensus::census_api_key("...", install = TRUE)`).
+
+# Exploratory Data Analysis
+
+## Parameters
+
+```{r parameters}
+# Permit types to count (matched against the `typeofwork` column)
+permit_types <- c("New Construction", "New Construction or Additions")
+
+acs_year <- 2023   # 5-year ACS ending in this year; also the block group vintage
+
+# A block group counts as "in a TOD zone" when at least this share of its
+# area is inside a transit-oriented overlay
+tod_min_share <- 0.5
+
+# Zoning column used as the categorical predictor:
+#   "long_code"   - base district (RSA-5, CMX-2, ...), about 39 levels
+#   "zoninggroup" - 4 broad groups (residential, commercial, industrial, special)
+zoning_var <- "long_code"
+
+# Zoning categories that are the main zoning of fewer block groups than this
+# are pooled into "Other"
+zoning_min_bg <- 15
+
+crs_m <- 26918   # UTM 18N, metres
+
+data_dir <- "data"
+dir.create("outputs", showWarnings = FALSE)
+```
+
+## Block groups
+
+```{r block-groups}
+block_groups <- block_groups(state = "PA", county = "Philadelphia", cb = TRUE,
+                             year = acs_year, progress_bar = FALSE) |>
+  st_transform(crs_m) |>
+  select(GEOID)
+
+block_groups$area_m2 <- as.numeric(st_area(block_groups))
+city <- st_union(block_groups)
+```
+
+## Outcome: building permits
+
+Permits come from the City's Carto API (new construction, issued 2013 onward)
+and are counted by the block group they fall in.
+
+```{r permits}
+permits_file <- file.path(data_dir, "permits.geojson")
+
+if (!file.exists(permits_file) || file.info(permits_file)$size == 0) {
+  query <- paste(
+    "SELECT * FROM permits WHERE (typeofwork LIKE 'New Cons%')",
+    "AND (permitissuedate >= '2013-01-01' AND permitissuedate < '2028-01-01')"
+  )
+  download.file(
+    paste0("https://phl.carto.com/api/v2/sql",
+           "?filename=permits&format=geojson&skipfields=cartodb_id&q=",
+           utils::URLencode(query, reserved = TRUE)),
+    permits_file, mode = "wb"
+  )
+}
+
+permits <- st_read(permits_file, quiet = TRUE) |>
+  select(permitnumber, typeofwork) |>
+  filter(!st_is_empty(geometry), typeofwork %in% permit_types) |>
+  st_transform(crs_m)
+
+block_groups$permits <- lengths(st_intersects(block_groups, permits))
+```
+
+`r nrow(permits)` permits of type `r paste(permit_types, collapse = "; ")`;
+`r sum(block_groups$permits)` fall inside a block group.
+
+```{r}
+ggplot(block_groups) +
+  geom_sf(aes(fill = permits), linewidth = 0.05) +
+  scale_fill_viridis_c(option = "magma", name = "permits", direction = -1,) +
+  labs(title = "New Construction Permits",
+       subtitle = "permit count by Census block group",
+       caption = "Source: City of Philadelphia L&I") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+## Predictors
+
+### Travel time to Center City (r5r)
+
+Median door-to-door time by walking + transit from each 250 m hexagon to the
+nearest point in Center City (tracts 1-12), averaged over the hexagons that
+overlap each block group. The routing only runs when
+`data/center_city_travel_time.gpkg` is missing; the first run also clips the
+Pennsylvania OSM extract, downloads SEPTA GTFS and builds the R5 network.
+
+```{r travel-time}
+tt_file <- file.path(data_dir, "center_city_travel_time.gpkg")
+
+if (!file.exists(tt_file)) {
+  rJavaEnv::use_java(21)   # R5 needs Java 21
+  library(r5r)
+
+  cell_size_m     <- 250         # hexagon width (metres)
+  depart_time     <- "07:30:00"  # start of the departure window
+  time_window_min <- 60          # travel time = median over this window
+  max_walk_min    <- 30
+  max_trip_min    <- 120
+  osm_buffer_m    <- 5000        # street network extends this far past the city
+
+  osm_state <- file.path(data_dir, "r5", "pennsylvania-latest.osm.pbf")
+  r5_dir    <- file.path(data_dir, "r5", "philadelphia")
+  raw_dir   <- file.path(data_dir, "raw")
+  dir.create(r5_dir,  recursive = TRUE, showWarnings = FALSE)
+  dir.create(raw_dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Origins: hexagon centroids across the city. Destinations: those in Center City.
+  tracts <- tracts(state = "PA", county = "Philadelphia", cb = TRUE,
+                   year = acs_year, progress_bar = FALSE) |>
+    st_transform(crs_m)
+  tract_city  <- st_union(tracts)
+  center_city <- tracts |> filter(as.numeric(NAME) < 13) |> st_union()
+
+  hexes <- st_make_grid(tract_city, cellsize = cell_size_m, square = FALSE) |>
+    st_as_sf() |>
+    rename(geometry = x)
+  centroids <- st_centroid(hexes$geometry)
+  keep      <- lengths(st_within(centroids, tract_city)) > 0
+  hexes     <- hexes[keep, ]
+  centroids <- centroids[keep]
+  hexes$id  <- as.character(seq_len(nrow(hexes)))
+  hexes$in_center_city <- lengths(st_within(centroids, center_city)) > 0
+
+  pts    <- st_coordinates(st_transform(centroids, 4326))
+  points <- data.frame(id = hexes$id, lon = pts[, 1], lat = pts[, 2])
+
+  # Street network: clip the statewide OSM file with the OSM library inside the R5 jar
+  osm_city <- file.path(r5_dir, "philadelphia.osm.pbf")
+  if (!file.exists(osm_city)) {
+    if (!file.exists(osm_state)) {
+      download.file(
+        "https://download.geofabrik.de/north-america/us/pennsylvania-latest.osm.pbf",
+        osm_state, mode = "wb"
+      )
+    }
+    r5_jar <- list.files(tools::R_user_dir("r5r", "cache"), "^r5-.*\\.jar$",
+                         recursive = TRUE, full.names = TRUE)
+    if (length(r5_jar) == 0) stop("R5 jar not found - run r5r::download_r5() first.")
+    rJava::.jinit(classpath = r5_jar[1])
+
+    bb      <- st_bbox(st_transform(st_buffer(tract_city, osm_buffer_m), 4326))
+    osm_db  <- tempfile("osm_clip_db")
+    osm_tmp <- file.path(raw_dir, "clip_in_progress.osm.pbf")
+    osm <- rJava::.jnew("com/conveyal/osmlib/OSM", osm_db)
+    rJava::.jfield(osm, "tileIndexing") <- TRUE
+    osm$readFromFile(normalizePath(osm_state))
+
+    clip <- rJava::.jnew("com/conveyal/osmlib/TileOSMSource", osm)
+    clip$setBoundingBox(bb[["ymin"]], bb[["xmin"]], bb[["ymax"]], bb[["xmax"]])
+    out_stream <- rJava::.jnew("java/io/FileOutputStream", osm_tmp)
+    pbf_writer <- rJava::.jnew("com/conveyal/osmlib/PBFOutput",
+                               rJava::.jcast(out_stream, "java/io/OutputStream"))
+    clip$copyTo(rJava::.jcast(pbf_writer, "com/conveyal/osmlib/OSMEntitySink"))
+    out_stream$close()
+    osm$close()
+    unlink(paste0(osm_db, c("", ".p")))
+    file.rename(osm_tmp, osm_city)
+  }
+
+  # Transit schedules: SEPTA bus/trolley/subway feed and Regional Rail feed
+  septa_bus  <- file.path(r5_dir, "septa_bus.zip")
+  septa_rail <- file.path(r5_dir, "septa_rail.zip")
+  if (!file.exists(septa_bus) || !file.exists(septa_rail)) {
+    septa_zip <- file.path(raw_dir, "septa_gtfs_public.zip")
+    if (!file.exists(septa_zip)) {
+      download.file(
+        "https://github.com/septadev/GTFS/releases/latest/download/gtfs_public.zip",
+        septa_zip, mode = "wb"
+      )
+    }
+    unzip(septa_zip, exdir = raw_dir)
+    file.rename(file.path(raw_dir, "google_bus.zip"),  septa_bus)
+    file.rename(file.path(raw_dir, "google_rail.zip"), septa_rail)
+  }
+
+  # Departure date: the Tuesday nearest the middle of the period both feeds cover
+  feed_range <- function(zip) {
+    cal <- fread(unzip(zip, "calendar.txt", exdir = tempfile()))
+    as.Date(as.character(c(min(cal$start_date), max(cal$end_date))), "%Y%m%d")
+  }
+  ranges     <- lapply(c(septa_bus, septa_rail), feed_range)
+  valid_from <- max(do.call(c, lapply(ranges, `[`, 1)))
+  valid_to   <- min(do.call(c, lapply(ranges, `[`, 2)))
+  days       <- seq(valid_from, valid_to, by = "day")
+  tuesdays   <- days[format(days, "%u") == "2"]
+  depart_date <- tuesdays[which.min(abs(tuesdays - (valid_from + (valid_to - valid_from) / 2)))]
+  departure_datetime <- as.POSIXct(paste(depart_date, depart_time),
+                                   tz = "America/New_York")
+
+  r5r_network <- build_network(data_path = r5_dir, verbose = FALSE)
+  ttm <- travel_time_matrix(
+    r5r_network,
+    origins            = points,
+    destinations       = points[hexes$in_center_city, ],
+    mode               = c("WALK", "TRANSIT"),
+    departure_datetime = departure_datetime,
+    time_window        = time_window_min,
+    percentiles        = 50,
+    max_walk_time      = max_walk_min,
+    max_trip_duration  = max_trip_min,
+    progress           = FALSE
+  )
+  stop_r5(r5r_network)
+  rJava::.jgc(R.gc = TRUE)
+
+  # Keep the fastest Center City destination for each origin
+  to_cc <- as.data.table(ttm)[, .(minutes = min(travel_time_p50)), by = .(id = from_id)]
+  hexes <- left_join(hexes, to_cc, by = "id")
+  st_write(hexes, tt_file, delete_dsn = TRUE, quiet = TRUE)
+}
+
+hexes <- st_read(tt_file, quiet = TRUE) |> st_transform(crs_m)
+
+# Mean of every hexagon overlapping the block group (hexagons with no route ignored)
+overlaps <- st_intersects(block_groups, hexes)
+block_groups$minutes <- vapply(
+  overlaps,
+  function(i) mean(hexes$minutes[i], na.rm = TRUE),
+  numeric(1)
+)
+block_groups$minutes[is.nan(block_groups$minutes)] <- NA
+```
+
+## ACS: poverty, income, education, housing
+
+Poverty, education and owner-occupancy are measured for the block group.
+The three medians (household income, gross rent, home value) are taken from
+the block group's census tract, because the ACS suppresses each of them for
+a fifth to a quarter of Philadelphia's block groups.
+
+```{r acs}
+acs_vars <- c(
+  pov_universe  = "C17002_001",   # people with a known poverty status
+  pov_under_50  = "C17002_002",   # income below 50% of the poverty line
+  pov_50_99     = "C17002_003",   # income 50-99% of the poverty line
+  edu_universe  = "B15003_001",   # population 25 and over
+  edu_bachelors = "B15003_022",
+  edu_masters   = "B15003_023",
+  edu_prof      = "B15003_024",
+  edu_doctorate = "B15003_025",
+  owner_occupied  = "B25003_002",   # owner-occupied housing units
+  renter_occupied = "B25003_003"    # renter-occupied housing units
+)
+
+# Medians, requested for tracts
+acs_tract_vars <- c(
+  med_hh_income = "B19013_001",   # median household income
+  gross_rent    = "B25064_001",   # median gross rent
+  home_value    = "B25077_001"    # median value of owner-occupied homes
+)
+
+acs <- get_acs(geography = "block group", variables = acs_vars,
+               state = "PA", county = "Philadelphia",
+               year = acs_year, survey = "acs5", output = "wide") |>
+  transmute(
+    GEOID,
+    poverty_rate   = 100 * (pov_under_50E + pov_50_99E) / na_if(pov_universeE, 0),
+    pct_bachelors   = 100 * (edu_bachelorsE + edu_mastersE + edu_profE + edu_doctorateE) /
+                        na_if(edu_universeE, 0),
+    pct_owner_occupied = 100 * owner_occupiedE /
+                           na_if(owner_occupiedE + renter_occupiedE, 0)
+  )
+
+# Tract medians; a block group's GEOID starts with its tract's
+acs_tract <- get_acs(geography = "tract", variables = acs_tract_vars,
+                     state = "PA", county = "Philadelphia",
+                     year = acs_year, survey = "acs5", output = "wide") |>
+  transmute(tract_geoid     = GEOID,
+            med_hh_income_k = med_hh_incomeE / 1000,
+            gross_rent      = gross_rentE,
+            home_value_k    = home_valueE / 1000)
+
+block_groups <- block_groups |>
+  left_join(acs, by = "GEOID") |>
+  mutate(tract_geoid = substr(GEOID, 1, 11)) |>
+  left_join(acs_tract, by = "tract_geoid") |>
+  select(-tract_geoid)
+```
+
+## Zoning layers from OpenDataPhilly
+
+Both zoning layers are ArcGIS feature services that return at most 2,000
+features per request, so they are downloaded page by page.
+
+```{r arcgis-helper}
+read_arcgis <- function(service, fields, cache_file) {
+  if (file.exists(cache_file)) return(st_read(cache_file, quiet = TRUE))
+
+  layer <- paste0("https://services.arcgis.com/fLeGjb7u4uXqeF9q/arcgis/rest/services/",
+                  service, "/FeatureServer/0/query")
+  n <- jsonlite::fromJSON(paste0(layer, "?where=1%3D1&returnCountOnly=true&f=json"))$count
+  page_size <- 2000
+
+  pages <- lapply(seq(0, n - 1, by = page_size), function(offset) {
+    tmp <- tempfile(fileext = ".geojson")
+    download.file(
+      paste0(layer, "?where=1%3D1&outFields=", paste(fields, collapse = ","),
+             "&outSR=4326&orderByFields=objectid&resultOffset=", offset,
+             "&resultRecordCount=", page_size, "&f=geojson"),
+      tmp, mode = "wb", quiet = TRUE
+    )
+    st_read(tmp, quiet = TRUE)
+  })
+
+  out <- do.call(rbind, pages)
+  if (nrow(out) != n) stop(service, ": expected ", n, " features, got ", nrow(out))
+  st_write(out, cache_file, delete_dsn = TRUE, quiet = TRUE)
+  out
+}
+```
+
+## TOD zone
+
+The overlay layer holds every zoning overlay in the city. The transit-oriented
+ones are the `/TOC` (Transit-Oriented Communities) station areas, the current
+name of the zoning code's TOD overlay. A block group is flagged when at least
+`r 100 * tod_min_share`% of its area is inside one.
+
+```{r tod}
+overlays <- read_arcgis("Zoning_Overlays", c("overlay_name", "overlay_symbol"),
+                        file.path(data_dir, "zoning_overlays.gpkg"))
+
+tod <- overlays |>
+  filter(grepl("Transit-Oriented", overlay_name, ignore.case = TRUE)) |>
+  st_transform(crs_m) |>
+  st_make_valid() |>
+  st_union()
+
+tod_overlap <- st_intersection(select(block_groups, GEOID), tod)
+tod_overlap$tod_m2 <- as.numeric(st_area(tod_overlap))
+
+block_groups <- block_groups |>
+  left_join(st_drop_geometry(tod_overlap), by = "GEOID") |>
+  mutate(tod_share = coalesce(tod_m2, 0) / area_m2,
+         tod       = as.integer(tod_share >= tod_min_share)) |>
+  select(-tod_m2)
+```
+
+`r sum(grepl("Transit-Oriented", overlays$overlay_name, ignore.case = TRUE))`
+TOD station areas; `r sum(block_groups$tod)` block groups are flagged, out of
+`r sum(block_groups$tod_share > 0)` that touch one at all.
+
+## Opportunity Zone
+
+Opportunity Zones were designated on 2010 census tracts, so they are matched
+spatially rather than by GEOID: a block group is in a zone when a point inside
+it falls in a designated tract.
+
+```{r opportunity-zones}
+opp_zones <- st_read(file.path(data_dir, "Opportunity Zones.geojson"), quiet = TRUE) |>
+  st_transform(crs_m) |>
+  st_make_valid()
+
+bg_points <- st_point_on_surface(st_geometry(block_groups))
+block_groups$opp_zone <- as.integer(lengths(st_intersects(bg_points, opp_zones)) > 0)
+```
+
+`r nrow(opp_zones)` Opportunity Zone tracts; `r sum(block_groups$opp_zone)`
+block groups are inside one.
+
+## Current zoning
+
+A block group usually contains several zoning districts, so each one is
+assigned the district that covers the most of its area.
+
+```{r zoning}
+zoning <- read_arcgis("Zoning_BaseDistricts", c("code", "long_code", "zoninggroup"),
+                      file.path(data_dir, "zoning_base_districts.gpkg")) |>
+  st_transform(crs_m) |>
+  st_make_valid()
+
+zoning_pieces <- st_intersection(select(block_groups, GEOID),
+                                 select(zoning, zoning = all_of(zoning_var)))
+zoning_pieces$piece_m2 <- as.numeric(st_area(zoning_pieces))
+
+main_zoning <- zoning_pieces |>
+  st_drop_geometry() |>
+  group_by(GEOID, zoning) |>
+  summarise(zone_m2 = sum(piece_m2), .groups = "drop") |>
+  group_by(GEOID) |>
+  mutate(zoning_share = zone_m2 / sum(zone_m2)) |>
+  slice_max(zone_m2, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(GEOID, zoning, zoning_share)
+
+# Most common category first, so it becomes the reference level in the model
+block_groups <- block_groups |>
+  left_join(main_zoning, by = "GEOID") |>
+  mutate(zoning = zoning |>
+           fct_lump_min(min = zoning_min_bg, other_level = "Other") |>
+           fct_infreq() |>
+           fct_relevel("Other", after = Inf))
+
+block_groups |>
+  st_drop_geometry() |>
+  count(zoning, name = "block_groups") |>
+  knitr::kable(caption = "Main zoning of each block group")
+```
+
+The main district covers a median of
+`r round(100 * median(block_groups$zoning_share, na.rm = TRUE))`% of its block
+group's zoned area.
+
+# Model data
+
+```{r model-data}
+predictors <- c("minutes", "poverty_rate", "med_hh_income_k", "pct_bachelors",
+                "gross_rent", "home_value_k", "pct_owner_occupied",
+                "tod", "opp_zone", "zoning")
+
+missing <- block_groups |>
+  st_drop_geometry() |>
+  summarise(across(all_of(predictors), ~ sum(is.na(.x)))) |>
+  pivot_longer(everything(), names_to = "predictor", values_to = "block_groups_missing")
+
+model_data <- block_groups |>
+  filter(if_all(all_of(predictors), ~ !is.na(.x)))
+
+knitr::kable(missing, caption = "Block groups with no value, by predictor")
+```
+
+`r nrow(model_data)` of `r nrow(block_groups)` block groups have every
+predictor and go into the model. The rest have no ACS estimate for at least
+one of the variables in the table above.
+
+```{r summary-stats}
+model_data |>
+  st_drop_geometry() |>
+  select(permits, minutes, poverty_rate, med_hh_income_k, pct_bachelors,
+         gross_rent, home_value_k, pct_owner_occupied, tod, opp_zone) |>
+  pivot_longer(everything(), names_to = "variable") |>
+  group_by(variable) |>
+  summarise(mean = mean(value), sd = sd(value), min = min(value),
+            median = median(value), max = max(value)) |>
+  knitr::kable(digits = 2, caption = "Summary statistics")
+```
+
+# Distributions and transformations
+
+Histograms of the outcome and the seven continuous predictors. The two binary
+predictors and zoning are categorical, so they are left out.
+
+```{r histograms, fig.width=9, fig.height=8}
+skewness <- function(x) mean((x - mean(x))^3) / sd(x)^3
+
+plot_histograms <- function(data, vars, title) {
+  data |>
+    st_drop_geometry() |>
+    select(all_of(unname(vars))) |>
+    pivot_longer(everything(), names_to = "variable") |>
+    mutate(variable = factor(variable, levels = vars, labels = names(vars))) |>
+    ggplot(aes(value)) +
+    geom_histogram(bins = 40, fill = "#3b6ea5", colour = "white", linewidth = 0.1) +
+    facet_wrap(~ variable, scales = "free") +
+    labs(x = NULL, y = "Block groups", title = title) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(),
+          plot.title = element_text(face = "bold"))
+}
+
+raw_vars <- c("Permits"                           = "permits",
+              "Travel time (minutes)"             = "minutes",
+              "Poverty rate (%)"                  = "poverty_rate",
+              "Median household income ($1,000s)" = "med_hh_income_k",
+              "Bachelor's or higher (%)"          = "pct_bachelors",
+              "Median gross rent ($)"             = "gross_rent",
+              "Median home value ($1,000s)"       = "home_value_k",
+              "Owner-occupied homes (%)"          = "pct_owner_occupied")
+
+plot_histograms(model_data, raw_vars, "Before transformation")
+```
+
+Skewness is 0 for a symmetric distribution; values above about 1 mean a long
+right tail. `log1p(x)` is `log(1 + x)`, which also works for the variables
+that have zeros.
+
+```{r skewness}
+model_data |>
+  st_drop_geometry() |>
+  select(all_of(unname(raw_vars))) |>
+  pivot_longer(everything(), names_to = "variable") |>
+  group_by(variable) |>
+  summarise(zeros = sum(value == 0),
+            skew_raw = skewness(value),
+            skew_log = skewness(log1p(value))) |>
+  knitr::kable(digits = 2, caption = "Skewness before and after a log transformation")
+```
+
+A log only helps a right-skewed variable, and a squared term only belongs in
+the model when the relationship with permits bends. The table below adds each
+squared term, one at a time, to the model with the log transformations
+applied.
+
+```{r transform}
+model_data <- model_data |>
+  mutate(log_permits       = log1p(permits),
+         log_poverty_rate  = log1p(poverty_rate),
+         log_med_hh_income = log(med_hh_income_k),
+         log_gross_rent    = log(gross_rent),
+         log_home_value    = log(home_value_k))
+
+log_formula <- log_permits ~ minutes + log_poverty_rate + log_med_hh_income +
+  pct_bachelors + log_gross_rent + log_home_value + pct_owner_occupied +
+  tod + opp_zone + zoning
+
+squared_tests <- lapply(
+  c("minutes", "log_poverty_rate", "log_med_hh_income", "pct_bachelors",
+    "log_gross_rent", "log_home_value", "pct_owner_occupied"),
+  function(v) {
+    term <- paste0("I(", v, "^2)")
+    f <- lm(update(log_formula, paste(". ~ . +", term)), data = st_drop_geometry(model_data))
+    data.frame(squared_term = v,
+               t_value = summary(f)$coefficients[term, "t value"],
+               p_value = summary(f)$coefficients[term, "Pr(>|t|)"])
+  }
+) |> bind_rows()
+
+knitr::kable(squared_tests, digits = 3, caption = "Significance of each squared term")
+```
+
+Transformations applied:
+
+- **Permits: log.** The strongest right skew of any variable; a few block
+  groups have hundreds of permits while the median has far fewer.
+- **Median household income: log, plus a squared term.** Right-skewed, and
+  nearly symmetric once logged. The squared term of the logged variable is
+  also significant.
+- **Poverty rate: log.** Right-skewed. The log overcorrects slightly because
+  of the block groups at zero, but leaves it less skewed than before.
+- **Bachelor's or higher: squared term added.** Not skewed enough for a log
+  (a log makes it worse), but its squared term is clearly significant.
+- **Median gross rent: log.** Moderately right-skewed, and close to symmetric
+  once logged. Its squared term is not significant.
+- **Median home value: log, plus a squared term.** Right-skewed, and nearly
+  symmetric once logged. The squared term of the logged variable is also
+  significant.
+- **Owner-occupied homes: unchanged.** Symmetric (a log makes it strongly
+  left-skewed), and its squared term is not significant.
+- **Travel time: unchanged.** Roughly symmetric, and its squared term is not
+  significant.
+
+```{r histograms-transformed, fig.width=9, fig.height=5.5}
+plot_histograms(model_data,
+                c("log(1 + permits)"             = "log_permits",
+                  "log(1 + poverty rate)"        = "log_poverty_rate",
+                  "log(median household income)" = "log_med_hh_income",
+                  "log(median gross rent)"       = "log_gross_rent",
+                  "log(median home value)"       = "log_home_value"),
+                "After transformation")
+```
+
+## Visualization
+
+- **Permits**: Focused in Center City, South Philadelphia, and Fishtown area.
+- **Poverty Rate**: Lowest in North Philadelphia
+- **% Bachelor's Degree or More**: Concentrated in Center City, University City, 
+and Chestnut Hill
+- **Median Gross Rent**: Highest in Center City, rent decreases with distance 
+from Center City
+- **Median Home Value**: Highest in Center City, University City, and Chestnut 
+Hill. Relatively low in North and West Philadelphia.
+- **Owner-Occupied Housing**: Lowest in North Philadelphia, University City, and
+Chinatown
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = log_permits), colour = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "magma", name = "log(1 + permits)") +
+  labs(title = "New Construction Permits",
+       subtitle = "log(1 + permit count) by Census block group",
+       caption = "Source: City of Philadelphia L&I") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = log_poverty_rate), colour = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "magma", name = "log(1 + %)") +
+  labs(title = "Poverty Rate",
+       subtitle = "log(1 + % below poverty line) by Census block group",
+       caption = "Source: ACS 5-Year Estimates") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = pct_bachelors), colour = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "magma", name = "% adults 25+") +
+  labs(title = "Bachelor's Degree or Higher",
+       subtitle = "% of adults 25+ with a bachelor's degree or higher, by Census block group",
+       caption = "Source: ACS 5-Year Estimates") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = log_gross_rent), colour = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "magma", name = "log($/month)") +
+  labs(title = "Median Gross Rent",
+       subtitle = "log(median gross rent) by Census tract",
+       caption = "Source: ACS 5-Year Estimates") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = log_home_value), colour = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "magma", name = "log($1,000s)") +
+  labs(title = "Median Home Value",
+       subtitle = "log(median owner-occupied home value) by Census tract",
+       caption = "Source: ACS 5-Year Estimates") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = pct_owner_occupied), colour = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "magma", name = "% occupied units") +
+  labs(title = "Owner-Occupied Housing",
+       subtitle = "% of occupied units that are owner-occupied, by Census block group",
+       caption = "Source: ACS 5-Year Estimates") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = factor(tod)), colour = "white", linewidth = 0.05) +
+  scale_fill_manual(values = c("0" = "grey80", "1" = "#2166ac"),
+                    labels = c("0" = "No", "1" = "Yes"),
+                    name   = "In TOD zone") +
+  labs(title = "Transit-Oriented Development (TOD) Zones",
+       subtitle = "Block groups with ≥50% area inside a Transit-Oriented Communities overlay",
+       caption = "Source: OpenDataPhilly Zoning Overlays") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = factor(opp_zone)), colour = "white", linewidth = 0.05) +
+  scale_fill_manual(values = c("0" = "grey80", "1" = "#d6604d"),
+                    labels = c("0" = "No", "1" = "Yes"),
+                    name   = "In Opp. Zone") +
+  labs(title = "Opportunity Zones",
+       subtitle = "Block groups falling inside a federally designated Opportunity Zone tract",
+       caption = "Source: OpportunityZones.com") +
+  theme_void(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+```
+
+```{r}
+ggplot(model_data) +
+  geom_sf(aes(fill = zoning)) +
+  labs(title = "Majority Zoning District",
+       subtitle = "Most land-area zoning district per Census block group",
+       caption = "Source: OpenDataPhilly Zoning Base Districts",
+       fill = "Zoning District") +
+  theme_void(base_size = 11) +
+  theme(plot.title    = element_text(face = "bold", size = 14),
+        legend.position = "right",
+        legend.text   = element_text(size = 7),
+        legend.key.size = unit(3, "mm"))
+```
+
+# OLS
+
+The outcome is `log(1 + permits)`, so each coefficient is approximately the
+proportional change in permits for a one-unit change in the predictor
+(multiply by 100 for a percentage). For logged poverty and logged rent it is
+roughly an elasticity. Income, home value and bachelor's share each have a
+squared term, so their effect depends on the level and the two coefficients
+must be read together.
+
+```{r ols}
+model_formula <- log_permits ~ minutes + log_poverty_rate +
+  log_med_hh_income + I(log_med_hh_income^2) +
+  pct_bachelors + I(pct_bachelors^2) +
+  log_gross_rent + log_home_value + I(log_home_value^2) + pct_owner_occupied +
+  tod + opp_zone + zoning
+
+fit <- lm(model_formula, data = st_drop_geometry(model_data))
+summary(fit)
+```
+
+Zoning coefficients are relative to `r levels(model_data$zoning)[1]`, the most
+common category.
+
+```{r coefficients}
+broom::tidy(fit, conf.int = TRUE) |>
+  knitr::kable(digits = 3, caption = "Coefficients with 95% confidence intervals")
+```
+
+```{r save-residuals}
+model_data$fitted   <- fitted(fit)
+model_data$residual <- resid(fit)
+
+st_write(model_data, file.path(data_dir, "permits_ols_residuals.gpkg"),
+         delete_dsn = TRUE, quiet = TRUE)
+```
+
+## Residuals
+
+```{r residuals-vs-fitted, fig.width=7, fig.height=4}
+ggplot(st_drop_geometry(model_data), aes(fitted, residual)) +
+  geom_hline(yintercept = 0, colour = "grey40") +
+  geom_point(alpha = 0.3, size = 1) +
+  labs(x = "Fitted log(1 + permits)", y = "Residual (log permits)",
+       title = "Residuals vs. fitted values") +
+  theme_minimal(base_size = 11)
+```
+
+```{r residual-map, fig.width=8, fig.height=9}
+# Symmetric colour scale around zero; the most extreme 2% share the end colours
+lim <- unname(quantile(abs(model_data$residual), 0.98))
+
+p <- ggplot() +
+  geom_sf(data = city, fill = "grey85", colour = NA) +
+  geom_sf(data = model_data, aes(fill = residual), colour = "white", linewidth = 0.05) +
+  geom_sf(data = city, fill = NA, colour = "grey30", linewidth = 0.3) +
+  scale_fill_distiller(
+    palette = "RdBu", direction = -1,
+    limits = c(-lim, lim), oob = scales::squish,
+    name = "Residual\n(log permits)",
+    guide = guide_colourbar(barheight = unit(60, "mm"), barwidth = unit(4, "mm"))
+  ) +
+  labs(
+    title    = "OLS residuals: log of new-construction permits",
+    subtitle = paste0(
+      "Observed minus predicted log(1 + permits), by Census block group.\n",
+      "Red = more permits than the model predicts, blue = fewer."
+    ),
+    caption  = paste0(
+      "n = ", nobs(fit), " block groups, R² = ",
+      formatC(summary(fit)$r.squared, format = "f", digits = 3),
+      ". Grey: left out of the model. Colour scale capped at ±",
+      formatC(lim, format = "f", digits = 1), " log units."
+    )
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    plot.title      = element_text(face = "bold", size = 14),
+    plot.subtitle   = element_text(colour = "grey25", lineheight = 1.1),
+    plot.caption    = element_text(colour = "grey40", hjust = 0),
+    plot.margin     = margin(10, 10, 10, 10),
+    plot.background = element_rect(fill = "white", colour = NA)
+  )
+
+ggsave("outputs/permits_ols_residuals.png", p, width = 8, height = 9, dpi = 300)
+
+```
+
+## Predictions
+
+"What if" scenarios for one block group: the one around the Snyder subway
+station (Broad Street Line, Broad St & Snyder Ave). Each scenario changes a
+single predictor and keeps every other predictor as observed, so the rows are
+not cumulative. Predictions are made on the `log(1 + permits)` scale and
+back-transformed, so each change is a percentage of the baseline prediction,
+not a fixed number of permits.
+
+```{r predictions}
+# Block group containing the Snyder station
+station <- st_sfc(st_point(c(-75.1694, 39.9236)), crs = 4326) |> st_transform(crs_m)
+example <- model_data[lengths(st_intersects(model_data, station)) > 0, ] |>
+  st_drop_geometry() |>
+  slice(1)
+
+# Densest residential district the model distinguishes. The high-density
+# districts (RM-3, RM-4) are the main zoning of too few block groups and were
+# pooled into "Other", so they cannot be predicted on their own.
+high_density_zoning <- "RM-2"
+stopifnot(high_density_zoning %in% levels(model_data$zoning))
+
+scenarios <- bind_rows(
+  list(
+    "Baseline (as observed)"             = example,
+    "Zoning: high-density residential"   = mutate(example, zoning = factor(high_density_zoning,
+                                                                           levels = levels(zoning))),
+    "TOD zone: FALSE to TRUE"            = mutate(example, tod = 1L),
+    "Opportunity Zone: FALSE to TRUE"    = mutate(example, opp_zone = 1L),
+    "Travel time to Center City: -10%"   = mutate(example, minutes = 0.9 * minutes)
+  ),
+  .id = "scenario"
+)
+
+pred <- predict(fit, newdata = scenarios, interval = "confidence", level = 0.95)
+
+predictions <- scenarios |>
+  transmute(scenario,
+            zoning,
+            tod      = tod == 1,
+            opp_zone = opp_zone == 1,
+            minutes,
+            pred_log_permits = pred[, "fit"],
+            pred_permits     = expm1(pred[, "fit"]),
+            ci_low           = expm1(pred[, "lwr"]),
+            ci_high          = expm1(pred[, "upr"]),
+            change_pct       = 100 * (pred_permits / pred_permits[1] - 1))
+
+knitr::kable(
+  predictions, digits = 1,
+  caption = paste0("Predicted new-construction permits for block group ", example$GEOID,
+                   " under each scenario (95% confidence interval on the prediction)")
+)
+```
+
+Block group `r example$GEOID` had `r example$permits` permits over the period
+and a baseline prediction of `r round(expm1(pred[1, "fit"]), 1)`. It is zoned
+`r example$zoning`, is `r if (example$tod == 1) "inside" else "outside"` a TOD
+overlay and `r if (example$opp_zone == 1) "inside" else "outside"` an
+Opportunity Zone.
+
+
+K-folds cross validation is used to test how well a model actually performs.
+To avoid spatial leakage through neighboring block groups, folds were created
+using spatial clusters. The exponential of log(permits) was taken after
+prediction to get the correct units for MAE and RMSE. Both RMSE and residuals
+were higher in areas with more permits, while error was low in areas with little
+to no permitss (primarily the suburban areas).
+
+```{r}
+# Create spatial folds via k-means on centroids
+set.seed(42)
+k <- 30
+
+# Extract centroid coordinates as the clustering input
+coords <- model_data |>
+  st_centroid() |>
+  st_coordinates()
+
+model_data$fold <- kmeans(coords, centers = k)$cluster
+
+# Check number of block groups per fold
+table(model_data$fold)
+```
+
+```{r}
+cv_results <- map_dfr(1:k, function(f) {
+  train <- model_data |> filter(fold != f) |> st_drop_geometry()
+  test  <- model_data |> filter(fold == f) |> st_drop_geometry()
+
+  # Drop zoning levels absent from this fold's training set
+  train <- train |> mutate(zoning = droplevels(zoning))
+
+  # Recode any test-set zoning levels not seen in training → "Other"
+  test <- test |>
+    mutate(zoning = fct_other(zoning,
+                              keep   = levels(train$zoning),
+                              other_level = "Other") |>
+             factor(levels = levels(train$zoning)))   # match level order exactly
+
+  fit_cv <- lm(model_formula, data = train)
+
+  test |>
+    mutate(
+      pred_count   = expm1(predict(fit_cv, newdata = test)),
+      actual_count = expm1(log_permits),
+      residual     = actual_count - pred_count
+    ) |>
+    summarise(
+      fold     = f,
+      n_bg     = n(),
+      mae      = mean(abs(actual_count - pred_count)),
+      rmse     = sqrt(mean((actual_count - pred_count)^2)),
+      residual = mean(residual)
+    )
+})
+```
+
+```{r}
+# Summary
+cv_results |>
+  summarise(
+    mean_mae  = mean(mae),
+    mean_rmse = mean(rmse),
+    n_folds   = n()
+  ) |>
+  knitr::kable(digits = 3, caption = sprintf("Spatial K-Fold CV summary (%d folds)", k))
+```
+
+```{r}
+# Map RMSE
+plot_data <- model_data |>
+  left_join(cv_results |> select(fold, residual, rmse), by = "fold")
+
+ggplot() +
+  geom_sf(data = city, fill = "grey85", colour = NA) +
+  geom_sf(data = plot_data, aes(fill = rmse),
+          colour = "white", linewidth = 0.05) +
+  geom_sf(data = city, fill = NA, colour = "grey30", linewidth = 0.3) +
+  scale_fill_distiller(
+    palette = "Reds",
+    direction = 1,
+    name    = "RMSE"
+  ) +
+  labs(
+    title    = "Spatial K-Fold Root Mean Squared Error by Block Group",
+    subtitle = "Red = higher error in predicted permits",
+    caption  = sprintf("Mean RMSE = %.1f permits | %d spatial folds",
+                       mean(cv_results$rmse), k)
+  ) +
+  theme_void(base_size = 11)
+```
+
+```{r}
+# Map residuals
+plot_data <- model_data |>
+  left_join(cv_results |> select(fold, residual, rmse), by = "fold")
+
+lim <- quantile(abs(plot_data$residual.y), 0.98, na.rm = TRUE)
+
+ggplot() +
+  geom_sf(data = city, fill = "grey85", colour = NA) +
+  geom_sf(data = plot_data, aes(fill = residual.y),
+          colour = "white", linewidth = 0.05) +
+  geom_sf(data = city, fill = NA, colour = "grey30", linewidth = 0.3) +
+  scale_fill_distiller(
+    palette = "RdBu", direction = -1,
+    limits  = c(-lim, lim), oob = scales::squish,
+    name    = "Residual\n(permits)"
+  ) +
+  labs(
+    title    = "Spatial K-Fold Residuals by Block Group",
+    subtitle = "Red = more permits than predicted, blue = fewer than predicted.",
+    caption  = sprintf("Mean MAE = %.1f permits | %d spatial folds",
+                       mean(cv_results$mae), k)
+  ) +
+  theme_void(base_size = 11)
+```
+
+# Limitations
+
+Due to the simplicity of this model, but complex nature of development, there 
+are many limitations. First, number of permits were close to non-existent in
+areas that are not downtown Philadelphia. This highly influenced the predictive
+power of the model in any areas other than where it is the most urban. This
+effect can be seen in the errors of the model, which were higher in areas with
+more permits, while areas with no permits had little to no error. The effects of
+the newly implemented TOC zones have yet to be seen, so future data will be
+extremely important.
+
+Second, using zoning as a predictor comes with a major drawback. High-density 
+projects are rarer, but provide more housing than low-density projects do. 
+Because the model uses the raw counts as the dependent variable, this highly 
+skews the effects of single-family permits due to their lower barrier to entry 
+and simpler process.
+
+Lastly, the model accuracy still needs improvement. The margin of error should
+be much lower before it is widely applied, as model inaccuracies can cost the 
+city valuable resources. Further development will likely start with the
+inclusion of more variables such as job gravity, . Furthermore, using more
+complex models like tree-based regression or neural networks will improve
+accuracy and create a more trust-worthy model. Local model-agnostic methods,
+such as SHAP or LIME, can be used to help explain variable importance to prevent
+an entirely black-box situation.
+
+  
+# Contribution
+- Gil: Model building and exploratory data analysis
+- Tatar: Predictions and write-up
+- Thomas: Presentation lead
